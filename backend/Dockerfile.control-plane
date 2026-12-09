@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1
+
+FROM rust:1.89-slim AS deps
+WORKDIR /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY Cargo.toml Cargo.lock ./
+COPY shared-types/Cargo.toml shared-types/Cargo.toml
+COPY data-plane/Cargo.toml data-plane/Cargo.toml
+COPY control-plane/Cargo.toml control-plane/Cargo.toml
+COPY mock-upstream/Cargo.toml mock-upstream/Cargo.toml
+RUN mkdir -p shared-types/src data-plane/src control-plane/src mock-upstream/src \
+    && echo "// stub" > shared-types/src/lib.rs \
+    && echo "// stub" > data-plane/src/lib.rs \
+    && echo "fn main() {}" > data-plane/src/main.rs \
+    && echo "fn main() {}" > control-plane/src/main.rs \
+    && echo "fn main() {}" > mock-upstream/src/main.rs \
+    && cargo build --release --bin fluxgate-data-plane --bin fluxgate-control-plane --bin fluxgate-mock-upstream
+
+FROM deps AS builder
+COPY shared-types/src shared-types/src
+COPY data-plane/src data-plane/src
+COPY control-plane/src control-plane/src
+COPY control-plane/migrations control-plane/migrations
+COPY mock-upstream/src mock-upstream/src
+RUN touch shared-types/src/lib.rs data-plane/src/lib.rs data-plane/src/main.rs control-plane/src/main.rs mock-upstream/src/main.rs \
+    && cargo build --release --bin fluxgate-control-plane
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home fluxgate
+
+COPY --from=builder /app/target/release/fluxgate-control-plane /usr/local/bin/fluxgate-control-plane
+
+USER 10001
+EXPOSE 8081
+ENV RUST_LOG=info
+
+HEALTHCHECK --interval=5s --timeout=3s --start-period=20s --retries=20 \
+    CMD curl -fsS http://127.0.0.1:8081/healthz || exit 1
+
+ENTRYPOINT ["/usr/local/bin/fluxgate-control-plane"]

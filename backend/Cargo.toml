@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = ["shared-types", "data-plane", "control-plane", "mock-upstream"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+hex = "0.4"
+base64 = "0.22"
+http = "1"
+bytes = "1"
+hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "server-auto", "http1", "http2", "tokio"] }
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+arc-swap = "1"
+ipnet = "2"
+hmac = "0.12"
+sha2 = "0.10"
+jsonwebtoken = "9"
+prometheus = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"

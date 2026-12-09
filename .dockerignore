@@ -1,0 +1,11 @@
+target/
+**/target/
+.git/
+.gitignore
+frontend/node_modules/
+frontend/.next/
+frontend/.next/standalone/
+deploy/.env
+*.log
+_prd_trd.txt
+docs/

@@ -1,0 +1,22 @@
+# Rust
+target/
+**/target/
+Cargo.lock.bak
+
+# Node
+node_modules/
+frontend/.next/
+frontend/out/
+frontend/tsconfig.tsbuildinfo
+
+# Local env & secrets — never commit
+.env
+.env.local
+deploy/.env
+*.pem
+*.key
+
+# Scratch
+_prd_trd.txt
+*.log
+.DS_Store

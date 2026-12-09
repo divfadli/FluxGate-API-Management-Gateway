@@ -1,0 +1,182 @@
+name: fluxgate
+
+# Local-first stack. Start with:
+#   cp deploy/.env.example deploy/.env
+#   docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+#
+# Layout: backend/  = Rust workspace (data plane, control plane, mock upstreams)
+#         frontend/ = Next.js console (own Dockerfile)
+
+x-rust-env: &rust-env
+    RUST_LOG: info
+
+services:
+    postgres:
+        image: postgres:16-alpine
+        container_name: fluxgate-postgres
+        environment:
+            POSTGRES_USER: ${POSTGRES_USER:-fluxgate}
+            POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fluxgate}
+            POSTGRES_DB: ${POSTGRES_DB:-fluxgate}
+        ports:
+            - "${POSTGRES_PORT:-5432}:5432"
+        volumes:
+            - postgres-data:/var/lib/postgresql/data
+        healthcheck:
+            test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fluxgate} -d ${POSTGRES_DB:-fluxgate}"]
+            interval: 3s
+            timeout: 3s
+            retries: 20
+        restart: unless-stopped
+
+    redis:
+        image: redis:7-alpine
+        container_name: fluxgate-redis
+        command: ["redis-server", "--save", "", "--appendonly", "no"]
+        ports:
+            - "${REDIS_PORT:-6379}:6379"
+        healthcheck:
+            test: ["CMD", "redis-cli", "ping"]
+            interval: 3s
+            timeout: 3s
+            retries: 20
+        restart: unless-stopped
+
+    nats:
+        image: nats:2.10-alpine
+        container_name: fluxgate-nats
+        command: ["-js", "-m", "8222"]
+        ports:
+            - "${NATS_PORT:-4222}:4222"
+            - "${NATS_MONITOR_PORT:-8222}:8222"
+        healthcheck:
+            test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz || exit 1"]
+            interval: 5s
+            timeout: 3s
+            retries: 20
+        restart: unless-stopped
+
+    # ---- mock upstream services (load balancing / circuit breaker targets) ----
+    mock-upstream-1:
+        build:
+            context: ../backend
+            dockerfile: Dockerfile.mock-upstream
+        container_name: fluxgate-mock-1
+        environment:
+            PORT: "9001"
+            SERVICE_NAME: mock-upstream-1
+            SLOW_MS: "0"
+            FAIL_RATE_PERCENT: "0"
+            <<: *rust-env
+        ports:
+            - "${MOCK1_PORT:-9001}:9001"
+        restart: unless-stopped
+
+    mock-upstream-2:
+        build:
+            context: ../backend
+            dockerfile: Dockerfile.mock-upstream
+        container_name: fluxgate-mock-2
+        environment:
+            PORT: "9002"
+            SERVICE_NAME: mock-upstream-2
+            SLOW_MS: "0"
+            FAIL_RATE_PERCENT: "0"
+            <<: *rust-env
+        ports:
+            - "${MOCK2_PORT:-9002}:9002"
+        restart: unless-stopped
+
+    # ---- control plane ------------------------------------------------------
+    control-plane:
+        build:
+            context: ../backend
+            dockerfile: Dockerfile.control-plane
+        container_name: fluxgate-control-plane
+        environment:
+            CP_LISTEN: 0.0.0.0:8081
+            DATABASE_URL: ${DATABASE_URL:-postgres://fluxgate:fluxgate@postgres:5432/fluxgate}
+            NATS_URL: ${NATS_URL:-nats://nats:4222}
+            REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+            API_KEY_PEPPER: ${API_KEY_PEPPER:-local-dev-pepper-4d2f9c1b7a-change-me}
+            TENANT_ID: ${TENANT_ID:-11111111-2222-3333-4444-555555555555}
+            DATA_PLANE_URL: http://localhost:8080
+            LOCAL_DEV_ALLOW_PRIVATE_UPSTREAMS: ${LOCAL_DEV_ALLOW_PRIVATE_UPSTREAMS:-true}
+            CORS_ALLOW_ORIGIN: ${CORS_ALLOW_ORIGIN:-http://localhost:3000}
+            <<: *rust-env
+        ports:
+            - "${CP_PORT:-8081}:8081"
+        depends_on:
+            postgres:
+                condition: service_healthy
+            nats:
+                condition: service_started
+            redis:
+                condition: service_healthy
+        restart: unless-stopped
+
+    # ---- data plane (gateway) ----------------------------------------------
+    data-plane:
+        build:
+            context: ../backend
+            dockerfile: Dockerfile.data-plane
+        container_name: fluxgate-data-plane
+        environment:
+            DP_LISTEN: 0.0.0.0:8080
+            CONTROL_PLANE_URL: ${CONTROL_PLANE_URL:-http://control-plane:8081}
+            NATS_URL: ${NATS_URL:-nats://nats:4222}
+            REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+            API_KEY_PEPPER: ${API_KEY_PEPPER:-local-dev-pepper-4d2f9c1b7a-change-me}
+            LOCAL_DEV_ALLOW_PRIVATE_UPSTREAMS: ${LOCAL_DEV_ALLOW_PRIVATE_UPSTREAMS:-true}
+            CORS_ALLOW_ORIGIN: ${CORS_ALLOW_ORIGIN:-http://localhost:3000}
+            <<: *rust-env
+        ports:
+            - "${DP_PORT:-8080}:8080"
+        depends_on:
+            control-plane:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+            nats:
+                condition: service_started
+        restart: unless-stopped
+
+    # ---- Next.js console ----------------------------------------------------
+    web:
+        build:
+            context: ../frontend
+            dockerfile: Dockerfile
+            args:
+                NEXT_PUBLIC_CONTROL_PLANE_URL: ${NEXT_PUBLIC_CONTROL_PLANE_URL:-http://localhost:8081}
+                NEXT_PUBLIC_DATA_PLANE_URL: ${NEXT_PUBLIC_DATA_PLANE_URL:-http://localhost:8080}
+        container_name: fluxgate-frontend
+        environment:
+            NEXT_PUBLIC_CONTROL_PLANE_URL: ${NEXT_PUBLIC_CONTROL_PLANE_URL:-http://localhost:8081}
+            NEXT_PUBLIC_DATA_PLANE_URL: ${NEXT_PUBLIC_DATA_PLANE_URL:-http://localhost:8080}
+        ports:
+            - "${WEB_PORT:-3000}:3000"
+        depends_on:
+            control-plane:
+                condition: service_healthy
+        restart: unless-stopped
+
+    prometheus:
+        image: prom/prometheus:v2.54.1
+        container_name: fluxgate-prometheus
+        command:
+            - "--config.file=/etc/prometheus/prometheus.yml"
+            - "--storage.tsdb.path=/prometheus"
+            - "--web.enable-lifecycle"
+        ports:
+            - "${PROMETHEUS_PORT:-9090}:9090"
+        volumes:
+            - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+            - prometheus-data:/prometheus
+        depends_on:
+            data-plane:
+                condition: service_healthy
+        restart: unless-stopped
+
+volumes:
+    postgres-data:
+    prometheus-data:
